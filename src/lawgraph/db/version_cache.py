@@ -203,6 +203,7 @@ RUN_QUIET = 300.0
 # database -> (the data version last seen, when it began to move, when it last moved)
 _moves: dict[str, tuple[str, float, float]] = {}
 _warmers: list[Callable[[Any], None]] = []
+_idlers: list[Callable[[Any], None]] = []  # ``on_idle``
 # database -> (store, due, version)
 _wanted: dict[str, tuple[Any, float, str | None]] = {}
 _warm_wake = threading.Condition(_lock)
@@ -235,6 +236,14 @@ def on_new_version(warm: Callable[[Any], None]) -> None:
     process did not know: the answers every visitor asks are then ready before they ask."""
     with _lock:
         _warmers.append(warm)
+
+
+def on_idle(function: Callable[[Any], None]) -> None:
+    """Run *function(store)* on the warm-up worker whenever it waits for nothing, for each
+    database it warmed that no run of the pipelines writes now (``in_run``): what decides
+    whether it is due is *function*'s own."""
+    with _lock:
+        _idlers.append(function)
 
 
 def warm(store: VersionedStore, *, settle: float | None = None) -> None:
@@ -283,9 +292,7 @@ def _warm_forever() -> None:
                 idle = not _wanted
                 polled = list(_polled.values())
         if idle:
-            # nothing wanted: a version this process did not know asks for a warm-up
-            for known in polled:
-                _version(known)
+            _while_idle(polled)
             continue
         with _lock:
             if not _wanted:
@@ -315,6 +322,16 @@ def _warm_forever() -> None:
                 _warming.discard(name)
         if superseded(store, version):
             warm(store)
+
+
+def _while_idle(polled: list[Any]) -> None:
+    """A version this process did not know asks for a warm-up; else the idlers run."""
+    for known in polled:
+        _version(known)
+    for store in polled:
+        if not _wanted and not in_run(_database(store)):
+            for function in list(_idlers):
+                _quietly(function, store)
 
 
 def computing(store: object) -> bool:
