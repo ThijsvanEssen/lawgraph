@@ -228,8 +228,7 @@ def _warm_neighborhoods(store: GraphStore) -> None:
 # every bucket, a page of each as the canvas asks it (``law_network`` of first-pages.json:
 # ``CANVAS_BUCKET`` and then ``NODE_BUCKET`` neighbours, ``props=canvas``). Not kept, but
 # its first reading is all disk: 2.1 to 2.5 s cold on prod, 0.1 s warm (26 Nov).
-# Last of the hourly part: what the articles, neighbourhoods and chains read before it would
-# push these pages out of the memory of the database again.
+# First of the hourly part: two minutes, before the articles of up to half an hour.
 LAW_NETWORK: dict[str, Any] = FIRST_PAGES["law_network"]
 # The laws with the most citations whose network is read, the most cited first, for at most
 # ``LAW_NETWORKS_FOR`` seconds: 50 laws take about 2 to 3 minutes cold.
@@ -533,20 +532,43 @@ def warm_up(store: GraphStore) -> None:
     # after "warm" (``/api/health``, which a deploy waits for): minutes, and each article
     # is asked far less than the lists above. Without a limit of time, but all of it ends
     # at newer data, whose warm-up cannot begin before this does.
-    stopped = partial(version_cache.superseded, store, version)
     if _due("common filters", store.name, COMMON_FILTERS_EVERY):
         _run("common filters", lambda: _warm_common_filters(store, version))
+    _warm_hourly(store, version)
+
+
+def _warm_hourly(store: GraphStore, version: str) -> None:
+    """The parts of every hour, each when due (``_due``), all of it ending at newer data
+    than *version*: the networks of the laws first (two minutes), then the articles (up to
+    half an hour) and what reads around them, then the terms searched most."""
+    stopped = partial(version_cache.superseded, store, version)
     if not stopped() and _due("most cited articles", store.name, ARTICLES_EVERY):
         for name, part in (
+            ("networks of the most cited laws", lambda: _warm_law_networks(store)),
             ("most cited articles", lambda: _warm_articles(store, version)),
             ("most cited neighbourhoods", lambda: _warm_neighborhoods(store)),
             ("chains between the most cited", lambda: _warm_chains(store)),
-            ("networks of the most cited laws", lambda: _warm_law_networks(store)),
         ):
             if not stopped():
                 _run(name, part)
     if not stopped() and _due("search terms", store.name, SEARCH_TERMS_EVERY):
         _run("search terms", lambda: _warm_search_terms(store))
+
+
+def warm_while_idle(store: GraphStore) -> None:
+    """The parts of every hour also when no new data comes (``version_cache.on_idle``:
+    while the warm-up waits and no run of the pipelines writes): what they read leaves the
+    memory of the database within hours, new data or not. Only once the warm-up is done
+    for the data as it is, and only when one of them is due."""
+    version = store.data_version()
+    hourly = (
+        ("most cited articles", ARTICLES_EVERY),
+        ("search terms", SEARCH_TERMS_EVERY),
+    )
+    if is_warm(version) and any(
+        _is_due(part, store.name, every) for part, every in hourly
+    ):
+        _warm_hourly(store, version)
 
 
 # The largest values of a facet counted, and the newest years: a small top, whatever the data
@@ -673,17 +695,20 @@ SEARCH_TERMS_EVERY = 3600.0
 _last_begun: dict[tuple[str, str], float] = {}
 
 
-def _due(part: str, database: str, every: float) -> bool:
-    """Whether the warm-up of *database* runs *part* now, begun last *every* seconds ago
-    or more; it notes when it does."""
-    now = time.monotonic()
+def _is_due(part: str, database: str, every: float) -> bool:
+    """Whether *part* of *database* was begun last *every* seconds ago or more (or never)."""
     last = _last_begun.get((part, database))
-    if last is not None and now - last < every:
-        logger.info(
-            "Warm-up of %s left: begun %s ago.", part, format_duration(now - last)
-        )
+    return last is None or time.monotonic() - last >= every
+
+
+def _due(part: str, database: str, every: float) -> bool:
+    """Whether the warm-up of *database* runs *part* now (``_is_due``); it notes when it
+    does."""
+    if not _is_due(part, database, every):
+        ago = time.monotonic() - _last_begun[(part, database)]
+        logger.info("Warm-up of %s left: begun %s ago.", part, format_duration(ago))
         return False
-    _last_begun[(part, database)] = now
+    _last_begun[(part, database)] = time.monotonic()
     return True
 
 

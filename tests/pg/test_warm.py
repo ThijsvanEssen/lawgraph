@@ -841,8 +841,8 @@ def test_the_networks_of_the_laws_cited_most_are_read_as_the_explorer_asks(
 def test_the_networks_of_laws_are_read_after_warm_once_an_hour(
     store: GraphStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Last of the hourly part, after the articles, neighbourhoods and chains (whose reads
-    would push them out again), at most once per ``ARTICLES_EVERY``."""
+    """First of the hourly part, before the articles of up to half an hour, at most once
+    per ``ARTICLES_EVERY``."""
     ran: list[str] = []
     monkeypatch.setattr(warm, "_warm_law_networks", lambda s: ran.append("laws"))
     monkeypatch.setattr(warm, "_warm_articles", lambda *a: ran.append("articles"))
@@ -853,4 +853,28 @@ def test_the_networks_of_laws_are_read_after_warm_once_an_hour(
     monkeypatch.setattr(warm, "_warm_search_terms", lambda s: None)
     warm.warm_up(store)
     warm.warm_up(store)
-    assert ran == ["articles", "neighbourhoods", "chains", "laws"]
+    assert ran == ["laws", "articles", "neighbourhoods", "chains"]
+
+
+def test_the_hourly_parts_run_while_idle_without_new_data(
+    store: GraphStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``warm_while_idle``: nothing before the warm-up is done for the data as it is; then
+    the parts of every hour when due, also when no new data came."""
+    ran: list[str] = []
+    monkeypatch.setattr(warm, "_warm_law_networks", lambda s: ran.append("laws"))
+    monkeypatch.setattr(warm, "_warm_articles", lambda *a: ran.append("articles"))
+    monkeypatch.setattr(warm, "_warm_neighborhoods", lambda s: None)
+    monkeypatch.setattr(warm, "_warm_chains", lambda s: None)
+    monkeypatch.setattr(warm, "_warm_search_terms", lambda s: ran.append("terms"))
+    warm.warm_while_idle(store)
+    assert ran == []  # not warm yet
+
+    warm.warm_up(store)
+    assert ran == ["laws", "articles", "terms"]
+    warm.warm_while_idle(store)  # within the hour
+    assert ran == ["laws", "articles", "terms"]
+
+    monkeypatch.setattr(warm, "ARTICLES_EVERY", 0.0)  # an hour later, the same data
+    warm.warm_while_idle(store)
+    assert ran == ["laws", "articles", "terms", "laws", "articles"]
