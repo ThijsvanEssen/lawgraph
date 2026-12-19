@@ -56,7 +56,13 @@ from lawgraph.api.routes import (
     stats,
 )
 from lawgraph.api.schemas.health import HealthDTO
-from lawgraph.api.warm import is_warm, last_runs, warm_up, warmed_version
+from lawgraph.api.warm import (
+    is_warm,
+    last_runs,
+    warm_up,
+    warm_while_idle,
+    warmed_version,
+)
 from lawgraph.config.settings import (
     ALLOWED_ORIGINS,
     API_HOST,
@@ -83,6 +89,7 @@ def _start_warm_up() -> None:
     if not API_WARM_UP:
         return
     version_cache.on_new_version(warm_up)
+    version_cache.on_idle(warm_while_idle)
     try:
         version_cache.warm(_store(), settle=0)
     except Exception as exc:  # noqa: BLE001 — the API starts without its warm-up

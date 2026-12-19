@@ -146,3 +146,24 @@ def test_a_poll_is_noticed_without_a_request(
     clock.move_to_wait(2 * poll)  # the worker reads the new one
     clock.move_to_wait(2 * poll + SETTLE)
     assert until(lambda: warmed == ["0", "1"])
+
+
+def test_the_idlers_run_while_nothing_is_wanted_and_no_run_writes(
+    clock: ManualClock, warmed: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without new data the worker runs the idlers at each poll of the version; during a
+    run of the pipelines it leaves them."""
+    idled: list[str] = []
+    monkeypatch.setattr(
+        version_cache, "_idlers", [lambda s: idled.append(s.data_version())]
+    )
+    data = _Data()
+    version_cache.warm(data, settle=0)
+    assert until(lambda: warmed == ["0"] and _done(data))
+    clock.move_to_wait(version_cache.VERSION_POLL)
+    assert until(lambda: idled == ["0"])
+
+    monkeypatch.setattr(version_cache, "in_run", lambda name: True)
+    clock.move_to_wait(2 * version_cache.VERSION_POLL)
+    assert clock.waits_until(3 * version_cache.VERSION_POLL)
+    assert idled == ["0"]
