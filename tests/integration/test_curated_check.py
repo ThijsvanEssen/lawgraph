@@ -5,8 +5,14 @@ number of seats differs from the plan's."""
 
 from __future__ import annotations
 
+import datetime as dt
+
+import pytest
+
+from lawgraph.commands import curated
 from lawgraph.commands.curated import database_notes, database_problems
 from lawgraph.config.constants import COLLECTION_FACTIONS, COLLECTION_INSTRUMENTS
+from lawgraph.core.curated import LISTS, CuratedList
 from lawgraph.core.models import Node
 from lawgraph.db import GraphStore, NodeWriter
 from tests.asserts import show_items
@@ -70,6 +76,34 @@ def test_a_number_of_seats_other_than_the_plans_is_a_problem_a_new_member_a_note
         "seating: a seat changed on 2026-09-02, after the plan of 2026-06-01 (the seating "
         "changes only when the numbers of seats do)"
     ) in database_notes(store)
+
+
+@pytest.mark.parametrize(
+    ("today", "seats", "wrong"),
+    [
+        (dt.date(2027, 1, 31), 3, False),
+        # the seats changed again, or the plan stays away too long: someone has to look
+        (dt.date(2027, 1, 31), 4, True),
+        (dt.date(2027, 2, 1), 3, True),
+    ],
+)
+def test_seats_known_to_wait_for_a_new_plan_are_a_note_until_their_day(
+    database: str,
+    monkeypatch: pytest.MonkeyPatch,
+    today: dt.date,
+    seats: int,
+    wrong: bool,
+) -> None:
+    document = {
+        **LISTS["seating"].document(),
+        "awaiting": {"seats": {"groep_nieuw": 3}, "until": "2027-01-31"},
+    }
+    monkeypatch.setattr(CuratedList, "document", lambda self: document)
+    monkeypatch.setattr(curated, "dutch_today", lambda: today)
+    store = GraphStore()
+    with NodeWriter(store) as writer:
+        writer.add(_faction("groep_nieuw", "Groep Nieuw", seats))
+    assert bool(curated._seating_problems(store)) is wrong
 
 
 def test_an_abbreviation_of_an_instrument_the_graph_lacks_is_a_problem(

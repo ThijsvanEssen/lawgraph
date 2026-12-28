@@ -138,7 +138,7 @@ def test_the_weekly_run_links_everything_before_it_fetches_what_is_missing(
         "semantic graph-article-terms",
         "expand-graph --light",
         "check",
-        "search-candidates",
+        "semantic rechtspraak-series",  # last: the one that can wait a week
     ]
     # each step took the lock on its own and let it go: a poll can run in between
     runs = (checkout / "logs" / "runs.log").read_text()
@@ -164,7 +164,7 @@ def test_a_failing_weekly_step_is_told_and_the_rest_still_runs(checkout: Path) -
     assert _calls(checkout)[-3:] == [
         "expand-graph --light",
         "check",
-        "search-candidates",
+        "semantic rechtspraak-series",
     ]
     assert (
         "weekly.sh: FAILED: lawgraph semantic tk"
@@ -341,7 +341,7 @@ def test_the_weekly_steps_keep_the_order_of_semantic_all(checkout: Path) -> None
     the registry, which puts what a step reads before it (``test_semantic_order_puts_what_is
     _read_first``: the linkers before graph-light, bwb before bwb-amendments, …). Left out
     are rechtspraak-citations, of which no step after it reads what it would add, and what
-    the daily run does the same."""
+    the daily run does the same; rechtspraak-series comes last."""
     from lawgraph.sources.registry import PIPELINES
 
     names = [pipeline.name for pipeline in PIPELINES["semantic"]]
@@ -361,8 +361,9 @@ def test_the_weekly_steps_keep_the_order_of_semantic_all(checkout: Path) -> None
     ]
     # each step once, the sliced ones per slice
     in_order = list(dict.fromkeys(ran))
-    left_out = {"rechtspraak-citations", *_left_to_the_daily_run()}
-    assert in_order == [name for name in names if name not in left_out]
+    last = "rechtspraak-series"
+    left_out = {"rechtspraak-citations", last, *_left_to_the_daily_run()}
+    assert in_order == [*(name for name in names if name not in left_out), last]
 
 
 def _left_to_the_daily_run() -> set[str]:
@@ -426,7 +427,7 @@ def test_a_slice_that_does_not_go_on_stops_with_a_failure(
     assert _calls(checkout)[-3:] == [
         "expand-graph --light",
         "check",
-        "search-candidates",
+        "semantic rechtspraak-series",
     ]
 
 
@@ -505,13 +506,13 @@ def test_a_skipped_weekly_step_is_in_its_alert(checkout: Path) -> None:
         LAWGRAPH_ALERT_COMMAND=f'echo "$LAWGRAPH_ALERT_MESSAGE" >> {alerts}',
     )
     assert done.returncode == 0
-    assert _calls(checkout)[-1] == "check"  # search-candidates found the lock held
+    assert _calls(checkout)[-1] == "check"  # rechtspraak-series found the lock held
     assert (
-        "weekly.sh: ok, skipped: lawgraph search-candidates"
+        "weekly.sh: ok, skipped: lawgraph semantic rechtspraak-series"
         in (checkout / "logs" / "runs.log").read_text()
     )
     assert alerts.read_text().splitlines() == [
-        "Week search-candidates: overgeslagen, lock-bezet [herhaalt]"
+        "Week semantic rechtspraak-series: overgeslagen, lock-bezet [herhaalt]"
     ]
 
 
@@ -556,7 +557,7 @@ def test_past_its_time_the_weekly_run_starts_no_step_and_tells_what_is_left(
     assert _calls(checkout)[-1] == "semantic graph-article-terms"
     assert (
         "weekly.sh: ok, left for next week: lawgraph expand-graph --light; "
-        "lawgraph check; lawgraph search-candidates"
+        "lawgraph check; lawgraph semantic rechtspraak-series"
     ) in (checkout / "logs" / "runs.log").read_text()
     assert alerts.read_text().splitlines() == [
         "Week expand-graph +2: blijft-liggen, te-laat [herhaalt]"
