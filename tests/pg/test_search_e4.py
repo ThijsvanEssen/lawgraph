@@ -31,6 +31,7 @@ from lawgraph.core import concepts
 from lawgraph.core.models import make_node_key
 from lawgraph.db import GraphStore, version_cache
 from lawgraph.db.queries.search import dispatch
+from lawgraph.db.queries.search.clause import QueryWords
 from lawgraph.db.queries.search.ranking import SCORE_CONTAINS, SCORE_TITLE
 from tests.databases import Api
 
@@ -254,6 +255,46 @@ def test_without_a_hit_of_every_word_the_hits_of_one_say_so(
 
     cited = _search(api, "Kamerstuk 35925 VI nr. 5", types="articles")
     assert (cited["total"], cited["matched"]) == (0, "all")
+
+
+def test_a_word_common_in_the_case_law_does_not_hide_the_judgment(
+    store: GraphStore, api: Api
+) -> None:
+    """The judgment on the Meta-bril says "uitspraak" nowhere in its summary, a word that
+    most judgments hold: it is found by the other two, alone and not among those that hold
+    "uitspraak"."""
+    # as rare as in the real case law: one of these holds "bril"
+    docs = [
+        {
+            "key": f"common_{n}",
+            "type": "judgment",
+            "labels": [],
+            "props": {
+                "source": "rechtspraak",
+                "summary": f"Uitspraak {'over de bril' if n == 0 else 'in beroep'}.",
+            },
+        }
+        for n in range(1500)
+    ]
+    store.bulk_insert_or_update_nodes(COLLECTION_JUDGMENTS, docs)
+    _put(
+        store,
+        COLLECTION_JUDGMENTS,
+        "meta_bril",
+        source="rechtspraak",
+        summary="Verbod op het aanbieden van een AI-bril (de Meta-bril).",
+    )
+    store.execute("ANALYZE judgments")
+    version_cache.clear()
+    for q in ("uitspraak meta bril", "meta-bril uitspraak"):
+        answer = _search(api, q, types="judgments")
+        assert _keys(answer, "judgments") == ["meta_bril"], q
+        assert answer["matched"] == "any", q
+    # nothing but common words, or none: as before
+    words = QueryWords(["uitspraak", "beroep"], [])
+    assert dispatch.rarer_words(store, "uitspraak beroep", words) is None
+    words = QueryWords(["meta", "bril"], [])
+    assert dispatch.rarer_words(store, "meta bril", words) is None
 
 
 @pytest.mark.parametrize("mode", ["full", "live"])

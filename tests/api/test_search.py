@@ -811,6 +811,7 @@ def test_best_is_the_match_of_the_resolver_when_it_is_sure(
         search_full=({}, set()),
         resolve_query=resolve_query,
         kept_notation_parser=lambda store, wait: object(),
+        rarer_words=None,
     )
     client = TestClient(app)
     for q, best in (("Grondwet artikel 1", match["id"]), ("grondwet", None)):
@@ -839,6 +840,7 @@ def test_no_hit_of_every_word_answers_those_of_one(
         query_words=lambda store, q: QueryWords(
             ["opzegtermijn", "huurcontract"], ["wat", "is", "de", "van", "mijn"]
         ),
+        rarer_words=None,  # none of its words is common
         concept_named=lambda q, words: None,  # no term of the list of concepts
     )
     body = (
@@ -864,6 +866,42 @@ def test_no_hit_of_every_word_answers_those_of_one(
     body = TestClient(app).get("/api/search", params={"q": "huurcontract"}).json()
     assert asked == [False]
     assert (body["matched"], body["total"]) == ("all", 0)
+
+
+@pytest.mark.parametrize("rare_finds", [True, False])
+def test_a_type_cut_off_does_not_keep_the_hits_of_fewer_words_away(
+    monkeypatch: pytest.MonkeyPatch, rare_finds: bool
+) -> None:
+    """ "uitspraak meta bril": no hit holds every word and the dossiers were cut off. Asked
+    again without the common word, then for one word at least; the dossiers stay named in
+    ``partial``."""
+    asked: list[tuple[list[str], bool]] = []
+
+    def search_full(store: Any, **kwargs: Any) -> tuple[dict[str, Any], set[str]]:
+        words, any_word = kwargs["words"].words, kwargs.get("any_word", False)
+        asked.append((words, any_word))
+        if any_word or (rare_finds and words == ["meta", "bril"]):
+            return {"judgments": [_item("bril", "judgments", SCORE_WORDS)]}, set()
+        return {"judgments": [], "dossiers": []}, {"dossiers"}
+
+    stub_route(
+        monkeypatch,
+        "search",
+        signed_of=None,
+        search_full=search_full,
+        query_words=lambda store, q: QueryWords(["uitspraak", "meta", "bril"], []),
+        rarer_words=lambda store, q, words: QueryWords(["meta", "bril"], []),
+        concept_named=lambda q, words: None,
+    )
+    body = (
+        TestClient(app).get("/api/search", params={"q": "uitspraak meta bril"}).json()
+    )
+    every = ["uitspraak", "meta", "bril"]
+    tries = [(every, False), (["meta", "bril"], False), (every, True)]
+    assert asked == (tries[:2] if rare_finds else tries)
+    assert [h["key"] for h in body["results"]["judgments"]] == ["bril"]
+    assert (body["matched"], body["words"]) == ("any", every)
+    assert body["partial"] == {"dossiers": True}
 
 
 def test_a_search_that_found_nothing_suggests_what_to_search_instead(

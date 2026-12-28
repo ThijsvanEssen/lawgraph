@@ -10,12 +10,15 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
+from lawgraph.config.constants import COLLECTION_JUDGMENTS
 from lawgraph.db import GraphStore
+from lawgraph.db.queries._bm25 import common_share
 from lawgraph.db.queries._helpers import side_by_side
 from lawgraph.db.queries.search.clause import (
     NO_PERIOD,
     Period,
     QueryWords,
+    is_phrase,
     query_words,
 )
 from lawgraph.db.queries.search.counts import Counted, count_type
@@ -47,6 +50,11 @@ LIVE_BUDGET = 0.25
 # citations reads every instrument: seconds after a poll) before it takes the one before.
 LIVE_STALE_WAIT = 0.05
 
+# A word that more than this share of the judgments holds in its summary says little of what
+# is looked for (``rarer_words``): "uitspraak", "rechter" and "voorzieningenrechter" are in
+# more than 5,000 of a million, "privacy" and "opzegtermijn" in fewer than 1,000.
+COMMON_SHARE = 0.003
+
 _SEARCHES = ThreadPoolExecutor(max_workers=4, thread_name_prefix="search")
 
 
@@ -65,6 +73,22 @@ def signed_of(
     if not tokens or not any(t in SEARCHES and SEARCHES[t].signatures for t in types):
         return None
     return signed_for(store, tokens)
+
+
+def rarer_words(store: GraphStore, q: str, words: QueryWords) -> QueryWords | None:
+    """*words* without those that are common in the case law (``COMMON_SHARE``): "uitspraak
+    meta bril" is about "meta bril". What a search is asked again by when no hit holds
+    every word. None when that leaves out none or all of them, and of a citation (its
+    parts are no words of what it cites); a phrase stays."""
+    rare = [
+        w
+        for w in words.words
+        if is_phrase(w)
+        or common_share(store, COLLECTION_JUDGMENTS, "summary", [w]) <= COMMON_SHARE
+    ]
+    if not rare or len(rare) == len(words.words) or _cites(store, q, STALE_WAIT):
+        return None
+    return QueryWords(rare, words.left_out, words.order)
 
 
 def _asked(

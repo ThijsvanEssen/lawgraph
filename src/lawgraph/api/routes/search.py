@@ -43,6 +43,7 @@ from lawgraph.db.queries.search.clause import Period, query_words
 from lawgraph.db.queries.search.counts import Counted
 from lawgraph.db.queries.search.dispatch import (
     LIVE_STALE_WAIT,
+    rarer_words,
     search_full,
     search_full_counted,
     search_live,
@@ -253,7 +254,9 @@ OFFSET_MAX = 500
         "words in a row (`gewichtige belangen van de staat`), an article that does by "
         "the case law that cites it the more (art. 8 Wiv 2017, seven judgments, above "
         "shorter articles that no judgment cites). When no hit of any type "
-        "holds every word of two or more, the full search (not `mode=live`) is asked again for "
+        "holds every word of two or more, the full search (not `mode=live`) is asked again, "
+        "first for the hits that hold every word but those common in the case law (`uitspraak "
+        "meta bril`: `meta bril`), then for "
         "the hits that hold one at least (of a ranked type those with more first; not of a "
         "citation, `Kamerstuk 35925 VI nr. 5`) and `matched` is `any`, else `all`. `toezegging`"
         " and `toezeggingen` name the type of a commitment and are left out of its search "
@@ -439,18 +442,7 @@ def search(
     }
     if sort == "newest":
         asked["newest"] = True
-    raw, partial, counted = _searched(store, mode, facets, asked)
-    any_word = (
-        mode == "full"
-        and not any(raw.values())
-        and not partial
-        and len(words.words) > 1
-    )
-    if any_word:
-        # no hit holds every word: those that hold one at least, said in ``matched``;
-        # not while typing, where a word not yet typed whole holds nothing yet
-        raw, partial, counted = _searched(store, mode, facets, asked, any_word=True)
-        any_word = any(raw.values())
+    raw, partial, counted, any_word = _found(store, mode, facets, asked)
 
     no_store_if(response, bool(partial))
     names = load_dossier_names(store) if "documents" in raw else {}
@@ -537,6 +529,31 @@ def _facets(
         for table, count in counted.items()
         if count is not None and count.facets
     }
+
+
+def _found(
+    store: GraphStore, mode: str, facets: bool, asked: dict[str, Any]
+) -> tuple[dict[str, list[dict[str, Any]]], set[str], dict[str, Counted | None], bool]:
+    """``_searched``, and whether its hits hold only some of the words (``matched``). When no
+    hit holds every word, the full search is asked again: for the hits that hold every word
+    but the common ones (``rarer_words``), then for those that hold one at least. Also when
+    a type was cut off: it stays in the types that fell back, and keeps the hits of the
+    others from no one. Not while typing, where a word not yet typed whole holds nothing."""
+    raw, partial, counted = _searched(store, mode, facets, asked)
+    words = asked["words"]
+    if mode != "full" or any(raw.values()) or len(words.words) < 2:
+        return raw, partial, counted, False
+    cut = partial
+    rarer = rarer_words(store, asked["q"], words)
+    if rarer:
+        signed = signed_of(store, asked["q"], asked["types"], rarer)
+        fewer = {**asked, "words": rarer, "signed": signed}
+        raw, partial, counted = _searched(store, mode, facets, fewer)
+        cut = cut | partial
+    if not any(raw.values()):
+        raw, partial, counted = _searched(store, mode, facets, asked, any_word=True)
+        cut = cut | partial
+    return raw, cut, counted, any(raw.values())
 
 
 def _searched(
