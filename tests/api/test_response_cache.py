@@ -413,3 +413,48 @@ def test_the_answer_of_a_kept_page_unpacks_to_its_json(
 
     _run(routes, data, test)
     assert kept["path"] == "/api/stats"
+
+
+def test_an_answer_kept_ahead_is_a_hit_for_the_first_visitor(
+    data: _Data, routes: _Routes
+) -> None:
+    """``keep_ahead`` (the warm-up, on a thread without an event loop) keeps the answer
+    under the key of a visitor's request, whatever the order of its parameters, once per
+    data version, and says whether it is kept."""
+    from starlette.middleware.gzip import GZipMiddleware
+
+    inner = GZipMiddleware(ReadDeadlineMiddleware(routes), minimum_size=1000)
+    site = ResponseCacheMiddleware(inner, store=lambda: data, api_version="9")  # type: ignore[arg-type,return-value]
+    assert response_cache.keep_ahead(site, "/api/ahead", "b=2&a=1")
+    assert response_cache.keep_ahead(site, "/api/ahead", "b=2&a=1")
+    assert routes.computed == ["/api/ahead"]
+
+    async def visit() -> httpx.Response:
+        transport = httpx.ASGITransport(app=site)
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://t"
+        ) as client:
+            return await client.get("/api/ahead?a=1&b=2")
+
+    answer = asyncio.run(visit())
+    assert _cache(answer) == "hit"
+    assert answer.json()["path"] == "/api/ahead"
+    assert routes.computed == ["/api/ahead"]
+
+    routes.status = 500
+    assert not response_cache.keep_ahead(site, "/api/broken", "")
+    assert not whole_answers._computing
+
+
+def test_the_rate_limit_does_not_count_an_answer_kept_ahead(
+    data: _Data, routes: _Routes
+) -> None:
+    from lawgraph.api.middleware import RateLimitMiddleware
+
+    site = RateLimitMiddleware(
+        ResponseCacheMiddleware(routes, store=lambda: data, api_version="9")  # type: ignore[arg-type,return-value]
+    )
+    site._calls = 1
+    assert response_cache.keep_ahead(site, "/api/one", "")
+    assert response_cache.keep_ahead(site, "/api/two", "")
+    assert not site._history

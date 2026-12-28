@@ -11,11 +11,11 @@ from typing import Any
 import pytest
 from fastapi import Response
 
-from lawgraph.api import warm
+from lawgraph.api import law_networks, response_cache, warm
 from lawgraph.api.params import Tier
 from lawgraph.api.routes import decisions, documents, instruments, judgments
 from lawgraph.core.time import dutch_today
-from lawgraph.db import GraphStore, request_context, version_cache
+from lawgraph.db import GraphStore, request_context, version_cache, whole_answers
 from lawgraph.db.queries import _bm25, warm_nodes
 from lawgraph.db.queries.articles import get_article_cited_by
 from tests.fakes import ManualClock, until
@@ -664,11 +664,6 @@ def test_the_warm_up_asks_the_first_pages_of_the_explorer(
     monkeypatch.setattr(warm, "most_cited_laws", lambda s, n: ["BWBR0001"])
     monkeypatch.setattr(warm_nodes, "get_node_with_neighbors", lambda *args: None)
     monkeypatch.setattr(warm, "get_node_neighborhood", lambda *a, **k: None)
-    monkeypatch.setattr(
-        warm,
-        "get_node_graph",
-        lambda *a, **k: asked.append(("get_node_graph", k["props"], k["limit"])),
-    )
     monkeypatch.setattr(warm, "_warm_search_terms", lambda store_: None)
     warm.warm_up(store)
 
@@ -691,8 +686,6 @@ def test_the_warm_up_asks_the_first_pages_of_the_explorer(
             ("get_feed_summary", None, first["home_summary"]["limit"]),
             ("get_feed", None, first["home_ek_votes"]),
             ("get_feed_summary", None, first["actueel_summary"]["limit"]),
-            *(("get_node_graph", first["law_network"]["props"], limit)
-              for limit in first["law_network"]["limits"]),
         },
         key=str,
     )  # fmt: skip
@@ -787,64 +780,121 @@ def test_the_neighborhoods_are_warmed_after_the_articles_once_an_hour(
     assert ran == ["articles", "neighborhoods"]
 
 
-def test_the_networks_of_the_laws_cited_most_are_read_as_the_explorer_asks(
-    store: GraphStore, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The network of each law cited most, the most cited first, read with what the
-    explorer asks when it opens Netwerk of a law (``law_network`` of
-    ``first-pages.json``: ``/api/nodes/instruments/{key}?limit=…&props=canvas``): the
-    query below the route gets the same arguments from the warm-up as from that request."""
-    from fastapi.testclient import TestClient
-
+def _site(store: GraphStore, monkeypatch: pytest.MonkeyPatch) -> Any:
+    """The whole app on *store*, keeping whole answers."""
     from lawgraph.api.app import app
     from lawgraph.api.dependencies import get_store
-    from lawgraph.api.routes import nodes as node_routes
-    from lawgraph.db.queries.nodes import get_node_with_neighbors
 
+    monkeypatch.setattr(whole_answers, "RESPONSE_BYTES", 16 * 2**20)
+    monkeypatch.setitem(app.dependency_overrides, get_store, lambda: store)
+    return app
+
+
+def _seed_laws(store: GraphStore, counts: dict[str, int]) -> None:
     store.bulk_insert_or_update_nodes(
         "instruments",
         [{"key": key, "type": "instrument", "labels": [],
           "props": {"bwb_id": key.upper(), "inbound_citation_count": n}}
-         for key, n in {"bwbr0000001": 3, "bwbr0000002": 9}.items()],
+         for key, n in counts.items()],
     )  # fmt: skip
-    read: list[tuple[tuple, dict]] = []
-    real = get_node_with_neighbors
-
-    def reading(*args, **kwargs):
-        read.append((args[1:], kwargs))
-        return real(*args, **kwargs)
-
-    monkeypatch.setattr(node_routes, "get_node_with_neighbors", reading)
-    warm._warm_law_networks(store)
-    page = warm_nodes.FIRST_PAGES["law_network"]
-    assert [args for args, _ in read] == [
-        ("instruments", key) for key in ("bwbr0000002", "bwbr0000001")
-        for _ in page["limits"]
-    ]  # fmt: skip
-    warmed = read[: len(page["limits"])]
-
-    read.clear()
-    app.dependency_overrides[get_store] = lambda: store
-    try:
-        client = TestClient(app)
-        for limit in page["limits"]:
-            answer = client.get(
-                "/api/nodes/instruments/bwbr0000002",
-                params={"limit": limit, "props": page["props"]},
-            )
-            assert answer.status_code == 200, answer.text
-    finally:
-        app.dependency_overrides.pop(get_store, None)
-    assert read == warmed
 
 
-def test_the_networks_of_laws_are_read_after_warm_once_an_hour(
+def test_the_networks_of_the_laws_cited_most_are_kept_as_the_explorer_asks(
     store: GraphStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """First of the hourly part, before the articles of up to half an hour, at most once
-    per ``ARTICLES_EVERY``."""
+    """After the warm-up the first request of the explorer for Netwerk of a law
+    (``law_network`` of ``first-pages.json``: ``/api/nodes/instruments/{key}?limit=…
+    &props=canvas``) gets a kept answer (``cache;desc=hit``), the same as without the
+    cache; the most cited law is asked first."""
+    from fastapi.testclient import TestClient
+
+    site = _site(store, monkeypatch)
+    _seed_laws(store, {"bwbr0000001": 3, "bwbr0000002": 9})
+    asked: list[str] = []
+    real = response_cache.keep_ahead
+
+    def keeping(site_: Any, path: str, query: str) -> bool:
+        asked.append(path)
+        return real(site_, path, query)
+
+    monkeypatch.setattr(law_networks, "keep_ahead", keeping)
+    warm._warm_law_networks(store, store.data_version(), site)
+    page = warm_nodes.FIRST_PAGES["law_network"]
+    paths = [f"/api/nodes/instruments/{key}" for key in ("bwbr0000002", "bwbr0000001")]
+    assert asked == [path for path in paths for _ in page["limits"]]
+
+    client = TestClient(site)
+    for path in paths:
+        for limit in page["limits"]:
+            params = {"limit": limit, "props": page["props"]}
+            answer = client.get(path, params=params)
+            assert answer.status_code == 200, answer.text
+            assert "cache;desc=hit" in answer.headers["server-timing"]
+            with monkeypatch.context() as off:
+                off.setattr(whole_answers, "RESPONSE_BYTES", 0)
+                assert client.get(path, params=params).json() == answer.json()
+
+
+def test_the_networks_of_laws_are_kept_once_per_data_version_and_day(
+    store: GraphStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Right after "warm", before the filters and the parts of every hour; again for newer
+    data and, while idle, after midnight (an answer is kept per day)."""
     ran: list[str] = []
-    monkeypatch.setattr(warm, "_warm_law_networks", lambda s: ran.append("laws"))
+    real = law_networks.keep_law_networks
+
+    def keeping(laws: Any, site: Any) -> int:
+        ran.append("laws")
+        return real(laws, site)
+
+    monkeypatch.setattr(warm, "keep_law_networks", keeping)
+    monkeypatch.setattr(warm, "_warm_common_filters", lambda *a: ran.append("filters"))
+    monkeypatch.setattr(warm, "_warm_hourly", lambda *a: None)
+    site = _site(store, monkeypatch)
+    warm.warm_while_idle(store, site)
+    assert ran == []  # not warm yet
+    warm.warm_up(store, site)
+    warm.warm_up(store, site)
+    warm.warm_while_idle(store, site)
+    assert ran == ["laws", "filters"]
+
+    _seed_laws(store, {"bwbr0000001": 3})
+    warm.warm_up(store, site)
+    assert ran == ["laws", "filters", "laws"]
+
+    tomorrow = dutch_today() + dt.timedelta(days=1)
+    monkeypatch.setattr(warm, "dutch_today", lambda: tomorrow)
+    warm.warm_while_idle(store, site)
+    warm.warm_while_idle(store, site)
+    assert ran == ["laws", "filters", "laws", "laws"]
+
+
+def test_the_networks_stop_at_newer_data_and_fail_when_not_kept(
+    store: GraphStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _seed_laws(store, {"bwbr0000001": 3, "bwbr0000002": 9})
+    asked: list[str] = []
+
+    def failing(site: Any, path: str, query: str) -> bool:
+        asked.append(path)
+        return False
+
+    monkeypatch.setattr(law_networks, "keep_ahead", failing)
+    version = store.data_version()
+    warm._warm_networks(store, version, _site(store, monkeypatch))
+    assert len(asked) == 4
+    assert warm.last_runs()[0]["outcome"] == "failed"
+
+    asked.clear()
+    _seed_laws(store, {"bwbr0000003": 1})
+    warm._warm_law_networks(store, version, _site(store, monkeypatch))
+    assert asked == []
+
+
+def test_the_parts_of_every_hour_run_in_their_order(
+    store: GraphStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ran: list[str] = []
     monkeypatch.setattr(warm, "_warm_articles", lambda *a: ran.append("articles"))
     monkeypatch.setattr(
         warm, "_warm_neighborhoods", lambda s: ran.append("neighbourhoods")
@@ -853,7 +903,7 @@ def test_the_networks_of_laws_are_read_after_warm_once_an_hour(
     monkeypatch.setattr(warm, "_warm_search_terms", lambda s: None)
     warm.warm_up(store)
     warm.warm_up(store)
-    assert ran == ["laws", "articles", "neighbourhoods", "chains"]
+    assert ran == ["articles", "neighbourhoods", "chains"]
 
 
 def test_the_hourly_parts_run_while_idle_without_new_data(
@@ -862,7 +912,6 @@ def test_the_hourly_parts_run_while_idle_without_new_data(
     """``warm_while_idle``: nothing before the warm-up is done for the data as it is; then
     the parts of every hour when due, also when no new data came."""
     ran: list[str] = []
-    monkeypatch.setattr(warm, "_warm_law_networks", lambda s: ran.append("laws"))
     monkeypatch.setattr(warm, "_warm_articles", lambda *a: ran.append("articles"))
     monkeypatch.setattr(warm, "_warm_neighborhoods", lambda s: None)
     monkeypatch.setattr(warm, "_warm_chains", lambda s: None)
@@ -871,10 +920,10 @@ def test_the_hourly_parts_run_while_idle_without_new_data(
     assert ran == []  # not warm yet
 
     warm.warm_up(store)
-    assert ran == ["laws", "articles", "terms"]
+    assert ran == ["articles", "terms"]
     warm.warm_while_idle(store)  # within the hour
-    assert ran == ["laws", "articles", "terms"]
+    assert ran == ["articles", "terms"]
 
     monkeypatch.setattr(warm, "ARTICLES_EVERY", 0.0)  # an hour later, the same data
     warm.warm_while_idle(store)
-    assert ran == ["laws", "articles", "terms", "laws", "articles"]
+    assert ran == ["articles", "terms", "articles"]

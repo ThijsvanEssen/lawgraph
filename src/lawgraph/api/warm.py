@@ -4,9 +4,9 @@ The facets and totals of the unfiltered lists, the statistics and coverage, the
 statistics of the search, the lower courts of Actueel, the pages of the newest cabinets,
 the dossiers of the active factions, the pages of the most cited laws (judgments, related
 laws, EU links), the dossiers of the homepage and the bills of its network; after those the
-lists under the filters visitors choose most (``_common_filter_parts``), and once an hour
-the most cited articles and laws as the canvas draws them. Off with
-``LAWGRAPH_API_WARM_UP=false``."""
+networks of the most cited laws as whole answers, the lists under the filters visitors
+choose most (``_common_filter_parts``), and once an hour the most cited articles as the
+canvas draws them. Off with ``LAWGRAPH_API_WARM_UP=false``."""
 
 from __future__ import annotations
 
@@ -15,8 +15,12 @@ import time
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, replace
 from functools import partial
+from itertools import takewhile
 from typing import Any
 
+from starlette.types import ASGIApp
+
+from lawgraph.api.law_networks import keep_law_networks
 from lawgraph.api.list_totals import list_totals
 from lawgraph.api.routes.dossiers import get_changed_articles, get_dossier
 from lawgraph.api.routes.factions import faction_dossiers
@@ -24,7 +28,6 @@ from lawgraph.api.routes.instruments import (
     get_instrument_eu_links,
     get_instrument_related_route,
 )
-from lawgraph.api.routes.nodes import get_node_graph
 from lawgraph.api.routes.stats import coverage_data, stats_data
 from lawgraph.api.schemas.feed import FeedItemDTO
 from lawgraph.config.constants import (
@@ -32,7 +35,6 @@ from lawgraph.config.constants import (
     CHAMBER_TK,
     CHAMBERS,
     COLLECTION_ARTICLES,
-    COLLECTION_INSTRUMENTS,
     COLLECTION_JUDGMENTS,
     KIND_TREATY,
 )
@@ -69,7 +71,6 @@ from lawgraph.db.queries.judgments import JudgmentFilters, get_judgments_list
 from lawgraph.db.queries.law_names import load_law_names
 from lawgraph.db.queries.members import load_member_slugs
 from lawgraph.db.queries.nodes import (
-    NO_FILTER,
     NeighborFilter,
     get_node_neighborhood,
 )
@@ -224,33 +225,23 @@ def _warm_neighborhoods(store: GraphStore) -> None:
         )
 
 
-# The network of a law as the explorer opens it (Netwerk of a law, one step): its node with
-# every bucket, a page of each as the canvas asks it (``law_network`` of first-pages.json:
-# ``CANVAS_BUCKET`` and then ``NODE_BUCKET`` neighbours, ``props=canvas``). Not kept, but
-# its first reading is all disk: 2.1 to 2.5 s cold on prod, 0.1 s warm (26 Nov).
-# First of the hourly part: two minutes, before the articles of up to half an hour.
-LAW_NETWORK: dict[str, Any] = FIRST_PAGES["law_network"]
-# The laws with the most citations whose network is read, the most cited first, for at most
-# ``LAW_NETWORKS_FOR`` seconds: 50 laws take about 2 to 3 minutes cold.
+# The laws with the most citations whose network is kept (``law_networks``), the most cited
+# first, for at most ``LAW_NETWORKS_FOR`` seconds: 50 laws take about 2 minutes cold.
 WARM_LAW_NETWORKS = 50
 LAW_NETWORKS_FOR = 300.0
+# per database: the data version and the day the networks were last begun for (an answer is
+# kept per day, so they are computed again after midnight)
+_networks_of: dict[str, tuple[str, dt.date]] = {}
 
 
-def _warm_law_networks(store: GraphStore) -> None:
+def _warm_law_networks(store: GraphStore, version: str, site: ASGIApp) -> None:
+    _networks_of[store.name] = (version, dutch_today())
     laws = most_cited_laws(store, WARM_LAW_NETWORKS)
-    for bwb_id in _for_a_while(laws, LAW_NETWORKS_FOR, "the networks of laws"):
-        for limit in LAW_NETWORK["limits"]:
-            get_node_graph(
-                COLLECTION_INSTRUMENTS,
-                bwb_id.lower(),
-                store,
-                NO_FILTER,
-                limit=limit,
-                offset=0,
-                sort="key",
-                props=LAW_NETWORK["props"],
-                edge_meta="light",
-            )
+    in_time = _for_a_while(laws, LAW_NETWORKS_FOR, "the networks of laws")
+    current = takewhile(lambda _: not version_cache.superseded(store, version), in_time)
+    missed = keep_law_networks(current, site)
+    if missed:
+        raise RuntimeError(f"{missed} answers not kept")
 
 
 def _warm_chains(store: GraphStore) -> None:
@@ -518,11 +509,12 @@ def _warm_lane(store: GraphStore, version: str, parts: tuple[Part, ...]) -> bool
     return True
 
 
-def warm_up(store: GraphStore) -> None:
+def warm_up(store: GraphStore, site: ASGIApp | None = None) -> None:
     """Compute what every visitor asks: ``PARTS``, then ``TAIL``, each in its order; each
     part on its own, so one that fails leaves the others, and one whose tables did not
     change since it was warmed left out; then, when both are done, the version it was
-    done for is kept (``is_warm``)."""
+    done for is kept (``is_warm``). *site*, the whole app, answers what is kept as a
+    visitor gets it (``_warm_law_networks``; without it that is left out)."""
     global _warmed
     version = store.data_version()
     if not (_warm_lane(store, version, PARTS) and _warm_lane(store, version, TAIL)):
@@ -532,19 +524,27 @@ def warm_up(store: GraphStore) -> None:
     # after "warm" (``/api/health``, which a deploy waits for): minutes, and each article
     # is asked far less than the lists above. Without a limit of time, but all of it ends
     # at newer data, whose warm-up cannot begin before this does.
+    # The networks first (two minutes): the others can take an hour.
+    _warm_networks(store, version, site)
     if _due("common filters", store.name, COMMON_FILTERS_EVERY):
         _run("common filters", lambda: _warm_common_filters(store, version))
     _warm_hourly(store, version)
 
 
+def _warm_networks(store: GraphStore, version: str, site: ASGIApp | None) -> None:
+    """The networks of the laws, once per data version and day."""
+    if site is not None and _networks_of.get(store.name) != (version, dutch_today()):
+        part = partial(_warm_law_networks, store, version, site)
+        _run("networks of the most cited laws", part)
+
+
 def _warm_hourly(store: GraphStore, version: str) -> None:
     """The parts of every hour, each when due (``_due``), all of it ending at newer data
-    than *version*: the networks of the laws first (two minutes), then the articles (up to
-    half an hour) and what reads around them, then the terms searched most."""
+    than *version*: the articles (up to half an hour) and what reads around them, then the
+    terms searched most."""
     stopped = partial(version_cache.superseded, store, version)
     if not stopped() and _due("most cited articles", store.name, ARTICLES_EVERY):
         for name, part in (
-            ("networks of the most cited laws", lambda: _warm_law_networks(store)),
             ("most cited articles", lambda: _warm_articles(store, version)),
             ("most cited neighbourhoods", lambda: _warm_neighborhoods(store)),
             ("chains between the most cited", lambda: _warm_chains(store)),
@@ -555,19 +555,20 @@ def _warm_hourly(store: GraphStore, version: str) -> None:
         _run("search terms", lambda: _warm_search_terms(store))
 
 
-def warm_while_idle(store: GraphStore) -> None:
-    """The parts of every hour also when no new data comes (``version_cache.on_idle``:
-    while the warm-up waits and no run of the pipelines writes): what they read leaves the
-    memory of the database within hours, new data or not. Only once the warm-up is done
-    for the data as it is, and only when one of them is due."""
+def warm_while_idle(store: GraphStore, site: ASGIApp | None = None) -> None:
+    """What is due while no new data comes (``version_cache.on_idle``: while the warm-up
+    waits and no run of the pipelines writes), once the warm-up is done for the data as it
+    is: the networks of the laws after midnight, and the parts of every hour, as what they
+    read leaves the memory of the database within hours, new data or not."""
     version = store.data_version()
+    if not is_warm(version):
+        return
+    _warm_networks(store, version, site)
     hourly = (
         ("most cited articles", ARTICLES_EVERY),
         ("search terms", SEARCH_TERMS_EVERY),
     )
-    if is_warm(version) and any(
-        _is_due(part, store.name, every) for part, every in hourly
-    ):
+    if any(_is_due(part, store.name, every) for part, every in hourly):
         _warm_hourly(store, version)
 
 
@@ -720,6 +721,7 @@ def forget() -> None:
     _warmed_parts.clear()
     _last_begun.clear()
     _last_runs.clear()
+    _networks_of.clear()
 
 
 # The terms searched most in the last ``search_stats.KEEP_DAYS`` days whose search the warm-up

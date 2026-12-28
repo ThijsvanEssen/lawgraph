@@ -5,6 +5,7 @@ import signal
 import sys
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
+from functools import partial
 from typing import Annotated, Any
 
 from fastapi import Depends, FastAPI, Response
@@ -88,8 +89,8 @@ def _start_warm_up() -> None:
     the data (``api/warm.py``). A database that cannot be reached is warmed later."""
     if not API_WARM_UP:
         return
-    version_cache.on_new_version(warm_up)
-    version_cache.on_idle(warm_while_idle)
+    version_cache.on_new_version(partial(warm_up, site=app))
+    version_cache.on_idle(partial(warm_while_idle, site=app))
     try:
         version_cache.warm(_store(), settle=0)
     except Exception as exc:  # noqa: BLE001 — the API starts without its warm-up
