@@ -9,6 +9,7 @@
 #   this same day, and runs them again at 00:00 UTC. What the steps of this run change reaches them then;
 # - rechtspraak-citations is left to the daily run: a judgment cited by ECLI that is not loaded yet is a stub the
 #   edge already reaches, and fills when it comes; the run over all (1h58m) adds nothing new each week;
+# - rechtspraak-series comes at the very end;
 # - rechtspraak (the article citations: a law loaded this week takes its citations over), bwb-definitions and
 #   bwb-amounts go in slices of RECHTSPRAAK_SLICE judgments (default 100000), DEFINITIONS_SLICE and AMOUNTS_SLICE
 #   regulations (default 5000).
@@ -110,7 +111,7 @@ run retrieve cbs
 run normalize cbs
 for name in $(.venv/bin/lawgraph semantic all --list); do
   case "$name" in
-    rechtspraak-citations) ;;
+    rechtspraak-citations | rechtspraak-series) ;;
     bwb-annexes | bwb-publications | bwb-relation-types | \
     eerstekamer | echr | eurlex-cjeu | graph-heat | graph-steps | kst-sru | \
     rechtspraak-conclusions | rechtspraak-duplicates | staatsblad | staatsblad-law-references | \
@@ -127,7 +128,9 @@ done
 # and what that round newly names, come with next week's run.
 run expand-graph --light
 run check
-run search-candidates
+# Last, as it takes about two hours and the daily run groups the days of the new judgments: when the time is over,
+# this waits for next week and not what only this run does.
+run semantic rechtspraak-series
 
 [ ! -s "$LAWGRAPH_RUN_RECORD" ] || tell weekly < "$LAWGRAPH_RUN_RECORD"
 if [ -n "$failures" ]; then
