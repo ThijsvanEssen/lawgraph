@@ -196,7 +196,21 @@ def _seating(entries: Entries) -> list[str]:
         found.append(
             "source: needs the url and the date (dated: YYYY-MM-DD) of the plan"
         )
+    awaiting = LISTS["seating"].document().get("awaiting")
+    if awaiting and not re.match(r"^\d{4}-\d{2}-\d{2}$", str(awaiting.get("until"))):
+        found.append("awaiting: needs the day it ends (until: YYYY-MM-DD)")
     return found
+
+
+def seats_awaiting_a_plan(today: str) -> dict[str, int]:
+    """Per faction key the number of seats known to differ from the seating plan while the
+    Kamer has published no new one (``awaiting`` of ``seating.json``); none after its day
+    ``until`` (*today*: YYYY-MM-DD)."""
+    awaiting = LISTS["seating"].document().get("awaiting") or {}
+    if today > str(awaiting.get("until") or ""):
+        return {}
+    seats: dict[str, int] = awaiting.get("seats") or {}
+    return seats
 
 
 def _judgment_names(entries: Entries) -> list[str]:

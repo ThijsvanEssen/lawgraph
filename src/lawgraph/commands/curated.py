@@ -25,8 +25,15 @@ from typing import Any
 from lawgraph.config.constants import COLLECTION_ARTICLES, COLLECTION_INSTRUMENTS
 from lawgraph.core.concept_articles import concepts
 from lawgraph.core.concepts import BLOCK, concept_of
-from lawgraph.core.curated import LISTS, Entries, place, problems
+from lawgraph.core.curated import (
+    LISTS,
+    Entries,
+    place,
+    problems,
+    seats_awaiting_a_plan,
+)
 from lawgraph.core.models import PipelineResult, make_node_key
+from lawgraph.core.time import dutch_today
 from lawgraph.db import GraphStore
 from lawgraph.db.queries.dossiers import tk_values
 from lawgraph.db.queries.factions import get_factions
@@ -169,14 +176,16 @@ def _seating_problems(store: GraphStore) -> list[str]:
     does not place (it would sit at the right end), and a faction whose number of seats
     differs from the plan's (a split, a new faction, elections: the Kamer then draws a new
     plan). A seat that changed after the plan (a new member in it) is only a note
-    (``database_notes``), as is a key of the plan no faction has (a partial database)."""
+    (``database_notes``), as are a key of the plan no faction has (a partial database) and
+    a number of seats known to wait for a new plan (``seats_awaiting_a_plan``)."""
     placed = LISTS["seating"].entries()
+    awaiting = seats_awaiting_a_plan(dutch_today().isoformat())
     found = []
     for doc in get_factions(store, active=True):
         props = doc.get("props") or {}
         seats = int(props.get("seats") or 0)
         key, name = doc["key"], props.get("abbreviation")
-        if seats <= 0:
+        if seats <= 0 or awaiting.get(key) == seats:
             continue
         if key not in placed:
             found.append(
@@ -219,6 +228,12 @@ def database_notes(store: GraphStore) -> list[str]:
         notes.append(
             f"seating: a seat changed on {changed}, after the plan of {dated} (the seating "
             "changes only when the numbers of seats do)"
+        )
+    awaiting = LISTS["seating"].document().get("awaiting")
+    if awaiting:
+        notes.append(
+            f"seating: {', '.join(awaiting['seats'])} wait for a new plan of the Tweede "
+            f"Kamer (wie zit waar), until {awaiting['until']}"
         )
     in_use = tk_values(store)
     for phase, value in LISTS["phases"].entries().items():
