@@ -11,7 +11,7 @@ from typing import Any
 import pytest
 from fastapi import Response
 
-from lawgraph.api import law_networks, warm
+from lawgraph.api import law_networks, response_cache, warm
 from lawgraph.api.params import Tier
 from lawgraph.api.routes import decisions, documents, instruments, judgments
 from lawgraph.core.time import dutch_today
@@ -811,7 +811,7 @@ def test_the_networks_of_the_laws_cited_most_are_kept_as_the_explorer_asks(
     site = _site(store, monkeypatch)
     _seed_laws(store, {"bwbr0000001": 3, "bwbr0000002": 9})
     asked: list[str] = []
-    real = law_networks.keep_ahead
+    real = response_cache.keep_ahead
 
     def keeping(site_: Any, path: str, query: str) -> bool:
         asked.append(path)
@@ -841,7 +841,7 @@ def test_the_networks_of_laws_are_kept_once_per_data_version_and_day(
     """Right after "warm", before the filters and the parts of every hour; again for newer
     data and, while idle, after midnight (an answer is kept per day)."""
     ran: list[str] = []
-    real = warm.keep_law_networks
+    real = law_networks.keep_law_networks
 
     def keeping(laws: Any, site: Any) -> int:
         ran.append("laws")
