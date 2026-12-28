@@ -4,7 +4,8 @@ bytes, the one used longest ago going first once together they pass ``RESPONSE_B
 is the answer of its version, and of a newer one while the new one computes, until it is
 ``MAX_STALE`` (6 h) old: so never longer than that after the newer version came. One
 computation per key at a time (``Computing``): by the request that asks first, in its own
-deadline (``look``), or in the background (``fill``), ``FILLS`` of those at most. Nothing
+deadline (``look``), or in the background (``fill``), ``FILLS`` of those at most, or by the
+warm-up before anyone asks (``ahead``). Nothing
 is computed here: the caller computes and ``settle``s.
 """
 
@@ -114,6 +115,22 @@ def fill(database: str, key: Hashable, interim: Any = None) -> Computing | None:
         if len(running) >= FILLS or (current is not None and not current.lost()):
             return None
         computing = _computing[entry] = _new(background=True, interim=interim)
+        return computing
+
+
+def ahead(database: str, version: str, key: Hashable) -> Computing | None:
+    """A computation of the whole answer for *key* before anyone asks (the warm-up), for the
+    caller to run and ``settle``: none when it is kept for *version* already or one runs for
+    it. No place of ``FILLS`` is taken, and a request that asks meanwhile waits for it as for
+    an equal request."""
+    entry = (database, key)
+    with _lock:
+        kept, current = _kept.get(entry), _computing.get(entry)
+        if (kept is not None and kept.version == version) or (
+            current is not None and not current.lost()
+        ):
+            return None
+        computing = _computing[entry] = _new(background=False)
         return computing
 
 
