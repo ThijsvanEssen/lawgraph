@@ -351,7 +351,7 @@ class RateLimitMiddleware:
         self._swept_at = self._clock()
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http":
+        if scope["type"] != "http" or scope.get(FILL):
             await self._app(scope, receive, send)
             return
 
@@ -429,8 +429,9 @@ def _refusal(headers: dict[bytes, bytes], retry_after: int) -> StarletteResponse
     )
 
 
-# The mark of a request the API makes itself (a page computed in the background,
-# ``response_cache``): its line in the log is ``[fill:<id>]``, no visitor's.
+# The mark of a request the API makes itself (an answer computed in the background or by the
+# warm-up, ``response_cache``): its line in the log is ``[fill:<id>]``, no visitor's, and the
+# rate limit does not count it. No client can set it: it is no header.
 FILL = "lawgraph.fill"
 # The method a client asked with, where the app is asked a GET for it (``response_cache``).
 ASKED = "lawgraph.asked"

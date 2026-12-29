@@ -14,7 +14,8 @@
   ``X-Render-Late``, or one without its first paint) is not kept: it is computed again in
   the background without those budgets (``watching_budgets``), on the background connections,
   ``FILLS`` at a time, and kept for the next request. One that asks meanwhile waits
-  ``FILL_WAIT`` for it, then gets the answer that was short (``cache;desc=late``).
+  ``FILL_WAIT`` for it, then gets the answer that was short (``cache;desc=late``);
+- the warm-up asks what visitors ask most before they do (``keep_ahead``).
 
 Kept: 200, 301, 404 and 410 without ``no-store`` (a partial answer and the health of the
 API, ``no_store_if``) and without a cookie. Never kept: a search (``UNCACHED``), a query
@@ -125,7 +126,7 @@ class ResponseCacheMiddleware:
         self._app = app
         self._versions = VersionReader(store)
         self._api_version = api_version
-        self._tasks: set[asyncio.Task[None]] = set()
+        self._tasks: set[asyncio.Task[bool]] = set()
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         version = None
@@ -137,6 +138,9 @@ class ResponseCacheMiddleware:
             return
         started = time.perf_counter()
         key = self._key(scope)
+        if scope.get(FILL):
+            await self._ahead(scope, send, database, version, key)
+            return
         found = whole_answers.look(database, version, key)
         answer, how = await self._answer(scope, database, version, key, found)
         if answer is None:
@@ -227,6 +231,19 @@ class ResponseCacheMiddleware:
         task.add_done_callback(self._tasks.discard)
         return computing
 
+    async def _ahead(
+        self, scope: Scope, send: Send, database: str, version: str, key: Hashable
+    ) -> None:
+        """Keep the answer to *scope* for *version* before a visitor asks it
+        (``keep_ahead``): 204 once it is kept or another computes it, else 503."""
+        computing = whole_answers.ahead(database, version, key)
+        kept = computing is None or await self._filled(
+            scope, database, version, key, computing
+        )
+        status = 204 if kept else 503
+        await send({"type": "http.response.start", "status": status, "headers": []})
+        await send({"type": "http.response.body", "body": b""})
+
     async def _filled(
         self,
         scope: Scope,
@@ -234,7 +251,9 @@ class ResponseCacheMiddleware:
         version: str,
         key: Hashable,
         computing: whole_answers.Computing,
-    ) -> None:
+    ) -> bool:
+        """Compute the answer to *scope* on the background connections and settle
+        *computing* with it; whether it may be kept."""
         try:
             with in_background():
                 answer = (await self._compute(scope, fill=True)).shared()
@@ -247,10 +266,11 @@ class ResponseCacheMiddleware:
                 scope.get("path"),
                 describe(exc),
             )
-            return
+            return False
         whole_answers.settle(
             database, key, computing, answer, _kept(key, version, answer)
         )
+        return answer.keepable
 
     async def _compute(self, scope: Scope, fill: bool = False) -> Answer:
         """The whole answer of the app to *scope*, gzip, never 304, for a client that never
@@ -269,6 +289,40 @@ class ResponseCacheMiddleware:
         with watching_budgets(patient=fill) as budget:
             await self._app(_inner(scope, fill), _staying(), capture)
         return Answer(status, headers, b"".join(body), budget.ran_out)
+
+
+def keep_ahead(site: ASGIApp, path: str, query: str) -> bool:
+    """Have *site* (the whole app) compute the answer to ``GET path?query`` and keep it as
+    for a visitor who asks that, unless it is kept for the data as it is now; whether it
+    is. For a thread without an event loop (the warm-up): it runs one of its own, so
+    that of the requests does not wait."""
+    statuses: list[int] = []
+
+    async def note(message: Message) -> None:
+        if message["type"] == "http.response.start":
+            statuses.append(message["status"])
+
+    scope: Scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "GET",
+        "scheme": "http",
+        "path": path,
+        "raw_path": path.encode(),
+        "root_path": "",
+        "query_string": query.encode(),
+        "headers": [],
+        "client": None,
+        "server": None,
+        FILL: True,
+    }
+
+    async def ask() -> None:
+        await site(scope, _staying(), note)
+
+    asyncio.run(ask())
+    return bool(statuses) and statuses[0] < 300
 
 
 def _kept(key: Hashable, version: str, answer: Answer) -> whole_answers.Kept | None:
