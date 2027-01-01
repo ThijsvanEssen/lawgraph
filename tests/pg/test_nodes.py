@@ -25,6 +25,7 @@ def _node(collection: str, key: str) -> tuple[str, dict[str, Any]]:
         "cabinets": "cabinet",
         "factions": "faction",
         "committees": "committee",
+        "decisions": "decision",
         "instruments": "instrument",
         "articles": "article",
     }[collection]
@@ -338,12 +339,105 @@ def test_the_edges_between_the_nodes_kept_are_read_from_their_own_edges_out(
     edges = [
         (n["Node Type"], n.get("Index Name"), n["Actual Rows"] * n["Actual Loops"])
         for n in plan_nodes(plan)
-        if n.get("Relation Name") == "edges"
+        if n.get("Relation Name") == "edges" and n["Actual Loops"] > 0
     ]
     assert edges == [
         ("Index Only Scan", "edges_from_cover", 201),
         ("Index Scan", "edges_pkey", 200),
     ], edges
+
+
+@pytest.fixture()
+def voters(store: GraphStore) -> GraphStore:
+    """Two factions (``x`` continues ``y``) and a member ``m`` of ``x`` that each vote on
+    every one of 3,000 decisions, each about a case: ``v0000`` and ``v0001`` about ``c``,
+    the others about one that is gone."""
+    decisions = [f"v{n:04}" for n in range(3000)]
+    for collection, keys in (
+        ("factions", ["x", "y"]),
+        ("members", ["m"]),
+        ("cases", ["c"]),
+        ("decisions", decisions),
+    ):
+        store.bulk_insert_or_update_nodes(
+            collection, [_node(collection, key)[1] for key in keys]
+        )
+    store.bulk_insert_or_update_edges(
+        [
+            *(
+                _edge(
+                    f"about{n}",
+                    f"decisions/{key}",
+                    "cases/c" if n < 2 else f"cases/gone{n}",
+                    "ABOUT",
+                )
+                for n, key in enumerate(decisions)
+            ),
+            _edge("seat", "members/m", "factions/x", "MEMBER_OF"),
+            _edge("continues", "factions/x", "factions/y", "CONTINUES"),
+            *(
+                _edge(f"{voter[-1]}{key}", voter, f"decisions/{key}", "VOTED")
+                for voter in ("factions/x", "factions/y", "members/m")
+                for key in decisions
+            ),
+        ]
+    )
+    store.vacuum_analyze()
+    return store
+
+
+def test_the_edges_of_a_faction_are_read_from_the_decisions_kept(
+    voters: GraphStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The votes of the factions on the decisions kept and the faction continued are there,
+    each once, and the 3,000 votes of each faction are not read for them. Without the scans
+    a planner takes for a table this small, or one whose pages a vacuum could not mark."""
+    calls = recorded(voters, monkeypatch)
+    kinds = node_queries.NeighborFilter(node_types=("decision", "faction"))
+    hood = node_queries.get_node_neighborhood(
+        voters, "cases", "c", depth=2, filters=kinds
+    )
+    votes = [f"{voter}{key}" for voter in "xy" for key in ("v0000", "v0001")]
+    assert sorted(e["key"] for e in hood["edges"]) == sorted(
+        ["about0", "about1", "continues", *votes]
+    )
+    ((statement, params, *_),) = [c for c in calls if "lg_neighborhood(" in c.text]
+    plan = explain(
+        voters, statement, params, disable=("seqscan", "bitmapscan"), analyze=True
+    )
+    scans = [
+        (n.get("Index Name"), n["Actual Rows"] + n.get("Rows Removed by Filter", 0))
+        for n in plan_nodes(plan)
+        if n.get("Relation Name") == "edges" and n["Actual Loops"] > 0
+    ]
+    indexes = {"edges_from_cover", "edges_to_cover", "edges_pkey"}
+    assert {name for name, _ in scans} == indexes, scans
+    assert all(rows < 50 for _, rows in scans), scans
+
+
+def test_the_neighborhood_of_a_faction_has_its_votes_and_its_members(
+    voters: GraphStore,
+) -> None:
+    hood = node_queries.get_node_neighborhood(voters, "factions", "x", depth=1, cap=5)
+    kept = {n["id"] for n in hood["nodes"]}
+    assert len(kept) == 5 and {"members/m", "factions/y"} < kept
+    touching = {
+        e["to_id"] if e["from_id"] == "factions/x" else e["from_id"]
+        for e in hood["edges"]
+        if "factions/x" in (e["from_id"], e["to_id"])
+    }
+    assert touching == kept
+
+
+def test_the_edges_of_a_faction_follow_the_relation_and_status(
+    voters: GraphStore,
+) -> None:
+    only = node_queries.NeighborFilter(relations=("CONTINUES",))
+    hood = node_queries.get_node_neighborhood(voters, "factions", "x", filters=only)
+    assert [e["key"] for e in hood["edges"]] == ["continues"]
+    other = node_queries.NeighborFilter(status="voorgesteld")
+    hood = node_queries.get_node_neighborhood(voters, "factions", "x", filters=other)
+    assert hood["edges"] == []
 
 
 def test_no_relation_asked_for_walks_nowhere(graph: GraphStore) -> None:

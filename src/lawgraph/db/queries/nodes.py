@@ -40,6 +40,7 @@ from lawgraph.db._rows import (
     node_date,
 )
 from lawgraph.db._sql import sql_text_array
+from lawgraph.db.neighborhood_sql import edges_between_sql
 from lawgraph.db.queries._helpers import _extract_confidence
 from lawgraph.db.queries._json_sql import array_or_empty
 from lawgraph.db.queries.derived_neighbors import DerivedBucket, derived_pages
@@ -803,7 +804,7 @@ def get_node_neighborhood(
     focal node is always kept). A node of a collection in *stop_at* but the focal one is
     kept but not walked through, but for the step to the faction or cabinet it sits in
     (``WALK_SEATS``). The result also carries every other edge of those relations and that
-    status between two of the nodes kept (those out of each, from its covering index). With
+    status between two of the nodes kept (``edges_between_sql``). With
     *canvas* a node carries only the props the canvas draws (``_rows.CANVAS_PROPS``) and an
     edge only the keys of its ``meta`` it reads, as a neighbour of ``props=canvas`` does;
     with *passages* an edge's ``meta`` has its ``passages``.
@@ -831,10 +832,8 @@ def get_node_neighborhood(
                     ) AS nodes,
                     (SELECT coalesce(json_agg(json_build_array(
                          e.key, e.from_id, e.to_id, e.doc) ORDER BY e.key), '[]')
-                     FROM walked w, unnest(w.ids || %(focal)s::text) f(id), LATERAL (
-                         SELECT c.key FROM edges c
-                         WHERE c.from_id = f.id AND c.to_id = ANY(w.ids || %(focal)s::text)
-                         ORDER BY c.relation NULLS LAST, c.to_collection NULLS LAST, c.key
+                     FROM walked w, LATERAL (
+                         {edges_between_sql("w.ids || %(focal)s::text")}
                      ) c JOIN edges e ON e.key = c.key WHERE true {filters.edge_sql("e")}) AS edges,
                     (SELECT {node_date("n")} FROM nodes n
                      WHERE n.id = %(focal)s
