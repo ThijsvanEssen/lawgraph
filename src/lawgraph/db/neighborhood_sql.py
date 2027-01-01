@@ -3,7 +3,42 @@
 
 from __future__ import annotations
 
+from lawgraph.config.constants import COLLECTION_FACTIONS
+from lawgraph.core.relations import RELATIONS
+from lawgraph.db._sql import sql_text_array
 from lawgraph.db.schema import node_exists
+
+# What a faction has edges to: its votes, by the ten thousand, and the faction it continues.
+_FROM_FACTIONS = [r for r in RELATIONS if COLLECTION_FACTIONS in r.sources]
+_FACTION_RELATIONS = sorted(r.name for r in _FROM_FACTIONS)
+_FACTION_TARGETS = sorted(
+    {to for r in _FROM_FACTIONS for of, to in r.ends if of == COLLECTION_FACTIONS}
+)
+
+
+def edges_between_sql(ids: str) -> str:
+    """SQL: the keys of the edges between two of the nodes *ids* (SQL, a ``text[]``), each
+    once, from a covering index alone: those out of each node, but of a faction from the
+    decisions and factions they reach. A faction votes on some 65,000 decisions, a decision
+    has the votes of some twenty factions. The ``ORDER BY`` is the index's, so the planner
+    takes that one."""
+    return f"""
+SELECT c.key FROM unnest({ids}) f(id), LATERAL (
+    SELECT e.key FROM edges e
+    WHERE e.from_id = f.id AND e.to_id = ANY({ids})
+    ORDER BY e.relation NULLS LAST, e.to_collection NULLS LAST, e.key
+) c
+WHERE split_part(f.id, '/', 1) <> '{COLLECTION_FACTIONS}'
+UNION ALL
+SELECT c.key FROM unnest({ids}) t(id), LATERAL (
+    SELECT e.key FROM edges e
+    WHERE e.to_id = t.id AND e.relation = ANY({sql_text_array(_FACTION_RELATIONS)})
+      AND e.from_collection = '{COLLECTION_FACTIONS}' AND e.from_id = ANY({ids})
+    ORDER BY e.relation NULLS LAST, e.from_collection NULLS LAST, e.key
+) c
+WHERE split_part(t.id, '/', 1) = ANY({sql_text_array(_FACTION_TARGETS)})
+"""
+
 
 # The nodes within w_depth edges of w_focal, at most w_cap of them, in one statement. A walk
 # that fits the cap is breadth first and keeps every node. One that does not shares the cap
