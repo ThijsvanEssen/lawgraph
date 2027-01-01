@@ -350,7 +350,8 @@ def test_the_edges_between_the_nodes_kept_are_read_from_their_own_edges_out(
 @pytest.fixture()
 def voters(store: GraphStore) -> GraphStore:
     """Two factions (``x`` continues ``y``) and a member ``m`` of ``x`` that each vote on
-    every one of 3,000 decisions, of which ``v0000`` and ``v0001`` are about one case."""
+    every one of 3,000 decisions, each about a case: ``v0000`` and ``v0001`` about ``c``,
+    the others about one that is gone."""
     decisions = [f"v{n:04}" for n in range(3000)]
     for collection, keys in (
         ("factions", ["x", "y"]),
@@ -363,8 +364,15 @@ def voters(store: GraphStore) -> GraphStore:
         )
     store.bulk_insert_or_update_edges(
         [
-            _edge("about0", "decisions/v0000", "cases/c", "ABOUT"),
-            _edge("about1", "decisions/v0001", "cases/c", "ABOUT"),
+            *(
+                _edge(
+                    f"about{n}",
+                    f"decisions/{key}",
+                    "cases/c" if n < 2 else f"cases/gone{n}",
+                    "ABOUT",
+                )
+                for n, key in enumerate(decisions)
+            ),
             _edge("seat", "members/m", "factions/x", "MEMBER_OF"),
             _edge("continues", "factions/x", "factions/y", "CONTINUES"),
             *(
@@ -382,7 +390,8 @@ def test_the_edges_of_a_faction_are_read_from_the_decisions_kept(
     voters: GraphStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The votes of the factions on the decisions kept and the faction continued are there,
-    each once, and the 3,000 votes of each faction are not read for them."""
+    each once, and the 3,000 votes of each faction are not read for them. Without the scans
+    a planner takes for a table this small, or one whose pages a vacuum could not mark."""
     calls = recorded(voters, monkeypatch)
     kinds = node_queries.NeighborFilter(node_types=("decision", "faction"))
     hood = node_queries.get_node_neighborhood(
@@ -393,9 +402,12 @@ def test_the_edges_of_a_faction_are_read_from_the_decisions_kept(
         ["about0", "about1", "continues", *votes]
     )
     ((statement, params, *_),) = [c for c in calls if "lg_neighborhood(" in c.text]
+    plan = explain(
+        voters, statement, params, disable=("seqscan", "bitmapscan"), analyze=True
+    )
     scans = [
-        (n["Index Name"], n["Actual Rows"] + n.get("Rows Removed by Filter", 0))
-        for n in plan_nodes(explain(voters, statement, params, analyze=True))
+        (n.get("Index Name"), n["Actual Rows"] + n.get("Rows Removed by Filter", 0))
+        for n in plan_nodes(plan)
         if n.get("Relation Name") == "edges" and n["Actual Loops"] > 0
     ]
     indexes = {"edges_from_cover", "edges_to_cover", "edges_pkey"}
